@@ -1,0 +1,7 @@
+__pycache__/
+*.onnx
+*.m4a
+*.wav
+.env*
+.venv/
+config.yaml
