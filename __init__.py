@@ -4,6 +4,7 @@ import time
 from .signing import verify, extract_audio
 import hashlib
 from .delivery import submit
+from . import bridge
 import json
 from pathlib import Path
 
@@ -18,7 +19,7 @@ DECODE_TIMEOUT = 120
 
 def register(ctx):
     ctx.register_platform(name="echo", label="Echo", adapter_factory=Echo, check_fn=lambda: True,
-                          required_env=["ECHO_SIGNING_SECRET"])
+                          allowed_users_env="ECHO_ALLOWED_USERS")
 
 
 class Echo(BasePlatformAdapter):
@@ -28,14 +29,19 @@ class Echo(BasePlatformAdapter):
         self.runner = self.worker = None
         self.lock = asyncio.Lock()
 
-    async def connect(self):
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
         cfg = self.settings
+        if "receiver" in cfg:
+            self.receiver = bridge.Receiver(self)
+            self.listener = await asyncio.start_unix_server(self.receiver.serve, bridge.address(cfg["receiver"]))
+            self._mark_connected()
+            return True
         self.key = (get_secret("ECHO_SIGNING_SECRET") or "").strip().encode()
         self.seen = {}
         self.pending = set()
         if not self.key:
             raise ValueError("Set ECHO_SIGNING_SECRET")
-        self.agents = cfg["agents"]
+        self.agents = await bridge.discover(cfg["gateways"]) if "gateways" in cfg else cfg["agents"]
         self.route("")
         try:
             await self._start_worker()
@@ -52,6 +58,10 @@ class Echo(BasePlatformAdapter):
             raise
 
     async def disconnect(self):
+        if getattr(self, "listener", None):
+            self.listener.close()
+            await self.listener.wait_closed()
+            self.receiver.remove_generated()
         if self.runner:
             await self.runner.cleanup()
         async with self.lock:
@@ -107,6 +117,17 @@ class Echo(BasePlatformAdapter):
         targets = self.route(text)
         if self.settings.get("dry_run") is not False:
             return web.json_response({"transcript": text, "targets": targets})
+        if "gateways" in self.settings:
+            if any(mode != "new" for mode in targets.values()):
+                raise web.HTTPServiceUnavailable(reason="Gateway transport requires new threads")
+            jobs = [bridge.call(self.agents[name]["peer"], dict(
+                op="deliver", name=name, text=text,
+                delivery=hashlib.sha256(json.dumps([delivery, name]).encode()).hexdigest()))
+                for name in targets]
+            results = await asyncio.gather(*jobs, return_exceptions=True)
+            if any(isinstance(result, BaseException) for result in results):
+                raise web.HTTPBadGateway()
+            return web.json_response({"runs": dict(zip(targets, results))})
         jobs = []
         for name, mode in targets.items():
             dest = self.agents[name]
@@ -121,6 +142,22 @@ class Echo(BasePlatformAdapter):
             raise web.HTTPBadGateway()
         return web.json_response({"runs": dict(zip(targets, results))})
 
+    async def _refresh(self):
+        if "gateways" not in self.settings:
+            return
+        try:
+            roster = await bridge.discover(self.settings["gateways"])
+            select("", roster, self.settings["default_agent"])
+        except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
+            # Never turn an unavailable gateway into a partial routing table.
+            raise web.HTTPServiceUnavailable(reason="Echo roster unavailable") from exc
+        if roster.keys() != self.agents.keys():
+            self.worker.stdin.write(json.dumps(list(roster)).encode() + b"\n")
+            await self.worker.stdin.drain()
+            if await self.worker.stdout.readline() != b"ready\n":
+                raise ValueError("Worker rejected vocabulary update")
+        self.agents = roster
+
     async def decode(self, audio):
         # Never release a partially consumed stream to the next request.
         async with self.lock:
@@ -128,6 +165,7 @@ class Echo(BasePlatformAdapter):
                 if self.worker is None or self.worker.returncode is not None:
                     await self._start_worker()
                 async with asyncio.timeout(DECODE_TIMEOUT):
+                    await self._refresh()
                     self.worker.stdin.write(base64.b64encode(audio) + b"\n")
                     await self.worker.stdin.drain()
                     line = await self.worker.stdout.readline()
@@ -144,8 +182,18 @@ class Echo(BasePlatformAdapter):
                 await self._stop_worker()
                 raise web.HTTPServiceUnavailable() from exc
 
-    async def send(self, *args, **kwargs):
-        raise NotImplementedError("Index is inbound only")
+    def _final_delivery_metadata(self, source, metadata):
+        return {**metadata, "thread_id": source.thread_id}
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        from gateway.platforms.base import SendResult
+        receiver = getattr(self, "receiver", None)
+        delivery = (metadata or {}).get("thread_id") or reply_to
+        result = receiver.answers.get(delivery) if receiver else None
+        if not result or result[0] != chat_id:
+            return SendResult(success=False, error="Unknown Echo thread")
+        result[1].append(content)
+        return SendResult(success=True, message_id=f"{delivery}:{len(result[1])}")
 
     async def get_chat_info(self, chat_id):
         return {"name": "Index", "type": "dm"}

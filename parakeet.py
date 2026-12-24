@@ -18,13 +18,20 @@ class Parakeet:
         self.tokens = [line.rsplit(" ", 1)[0] for line in (folder / "vocab.txt").read_text().splitlines()]
         if len(self.tokens) != 8193 or self.tokens[-1] != "<blk>":
             raise ValueError("Expected Parakeet TDT v3 vocabulary")
+        self.ids = {piece: i for i, piece in enumerate(self.tokens)}
+        self.set_names(names)
+
+    def set_names(self, names):
         # Match all possible subword splits, not just a single tokenization.
-        self.bias = {}
+        bias = {}
         for name in names:
             word = "▁" + name.replace(" ", "▁")
             for pos in range(len(word)):
-                ids = {i for i, token in enumerate(self.tokens) if token and word.startswith(token, pos)}
-                self.bias.setdefault(word[:pos], set()).update(ids)
+                for end in range(pos + 1, len(word) + 1):
+                    token = self.ids.get(word[pos:end])
+                    if token is not None:
+                        bias.setdefault(word[:pos], set()).add(token)
+        self.bias = bias
 
     def transcribe(self, audio):
         import numpy as np
@@ -65,6 +72,10 @@ if __name__ == "__main__":
     model = Parakeet(Path(sys.argv[1]), json.loads(sys.stdin.buffer.readline()))
     print("ready", flush=True)
     for line in sys.stdin.buffer:
+        if line.startswith(b"["):
+            model.set_names(json.loads(line))
+            print("ready", flush=True)
+            continue
         try:
             result = model.transcribe(base64.b64decode(line))
         except (ValueError, subprocess.SubprocessError):

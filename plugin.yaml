@@ -1,4 +1,4 @@
 name: echo
-version: 0.1.0
+version: 0.2.0
 description: Index 01 voice routing with local Parakeet transcription
 provides_platforms: [echo]
