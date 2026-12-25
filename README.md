@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/echo.webp" width="320" alt="Echo, illustrated by Gaia"></p>
+<img src="assets/echo-banner.webp" width="100%" alt="Echo speaks, sending golden sound waves toward stars across a deep blue sky.">
 
 # Echo
 
